@@ -568,19 +568,20 @@ function makeEnv({ platform, userAgent, storage, search = '', now = undefined } 
 // 8. URL Overrides (?webgpuMode=low-memory|standard|recalibrate|reset, ?webgpuExec=...)
 // ---------------------------------------------------------------------------
 {
-  assert.deepEqual(parseWebGpuUrlOverrides('?webgpuMode=low-memory'), { mode: 'low-memory', exec: '' });
-  assert.deepEqual(parseWebGpuUrlOverrides('?webgpuMode=low-memory&webgpuExec=single'), { mode: 'low-memory', exec: 'single' });
-  assert.deepEqual(parseWebGpuUrlOverrides('?webgpuMode=standard&webgpuExec=chunked'), { mode: 'standard', exec: 'paced' });
-  assert.deepEqual(parseWebGpuUrlOverrides('?webgpuMode=reset'), { mode: 'recalibrate', exec: '' });
-  assert.deepEqual(parseWebGpuUrlOverrides('?webgpuMode=recalibrate'), { mode: 'recalibrate', exec: '' });
+  assert.deepEqual(parseWebGpuUrlOverrides('?webgpuMode=low-memory'), { mode: 'low-memory', exec: '', disableSubgroups: false });
+  assert.deepEqual(parseWebGpuUrlOverrides('?webgpuMode=low-memory&webgpuExec=single'), { mode: 'low-memory', exec: 'single', disableSubgroups: false });
+  assert.deepEqual(parseWebGpuUrlOverrides('?webgpuMode=standard&webgpuExec=chunked'), { mode: 'standard', exec: 'paced', disableSubgroups: false });
+  assert.deepEqual(parseWebGpuUrlOverrides('?webgpuMode=reset'), { mode: 'recalibrate', exec: '', disableSubgroups: false });
+  assert.deepEqual(parseWebGpuUrlOverrides('?webgpuMode=recalibrate&disableSubgroups=1'), { mode: 'recalibrate', exec: '', disableSubgroups: true });
 
   const appliedLow = applyWebGpuUrlOverrides({ quantize8Bit: true }, '?webgpuMode=low-memory');
   assert.equal(appliedLow.forceLowMem128, true);
   assert.equal(appliedLow.webgpuExecMode, 'paced');
 
-  const appliedLowSingle = applyWebGpuUrlOverrides({ quantize8Bit: true }, '?webgpuMode=low-memory&webgpuExec=single');
+  const appliedLowSingle = applyWebGpuUrlOverrides({ quantize8Bit: true }, '?webgpuMode=low-memory&webgpuExec=single&disableSubgroups=1');
   assert.equal(appliedLowSingle.forceLowMem128, true);
   assert.equal(appliedLowSingle.webgpuExecMode, 'single');
+  assert.equal(appliedLowSingle.disableSubgroups, true);
 
   const storage = createMemoryStorage();
   const devBase = makeDevice({ adapterInfo: {}, glRenderer: 'Brave' });
