@@ -1,0 +1,437 @@
+diff --git a/index.html b/index.html
+index 9738a77..dd52169 100644
+--- a/index.html
++++ b/index.html
+@@ -6,24 +6,8 @@
+   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+   <meta name="color-scheme" content="dark" />
+   <meta name="theme-color" content="#1e2024" />
+-  <meta name="description" content="Local in-browser 3D MRI brain segmentation and skull stripping powered by WebGPU, WebGL2, and WebAssembly. Zero uploads, offline PWA, local DICOM to CSV." />
+-  <link rel="canonical" href="https://brainchop.org/" />
+-
+-  <!-- Open Graph & X/Twitter social cards -->
+-  <meta property="og:type" content="website" />
+-  <meta property="og:site_name" content="BrainChop" />
+-  <meta property="og:url" content="https://brainchop.org/" />
+-  <meta property="og:title" content="BrainChop — 3D Brain MRI Segmentation in Your Browser" />
+-  <meta property="og:description" content="104-region Desikan-Killiany parcellation & omnimodal skull stripping in under 4s via WebGPU. 100% client-side, zero uploads, local DICOM folders & CSV stats, offline PWA." />
+-  <meta property="og:image" content="https://brainchop.org/og-card.jpg" />
+-  <meta property="og:image:type" content="image/jpeg" />
+-  <meta property="og:image:width" content="1200" />
+-  <meta property="og:image:height" content="627" />
+-  <meta property="og:image:alt" content="BrainChop v5 — 3D 104-region parcellated human brain running locally in WebGPU" />
+-  <meta name="twitter:card" content="summary_large_image" />
+-  <meta name="twitter:title" content="BrainChop — 3D Brain MRI Segmentation in Your Browser" />
+-  <meta name="twitter:description" content="104-region 3D MRI parcellation & omnimodal skull stripping in <4s on WebGPU. Zero uploads, offline PWA, local DICOM to CSV." />
+-  <meta name="twitter:image" content="https://brainchop.org/og-card.jpg" />
++  <meta name="robots" content="noindex" />
++  <meta name="description" content="Test local 3D segmentation corrections. Press E to draw on a slice and compare how the edit spreads." />
+ 
+   <!-- PWA manifest & icons -->
+   <link rel="manifest" href="./manifest.webmanifest" />
+@@ -31,7 +15,7 @@
+   <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+ 
+   <link rel="stylesheet" href="./src/style.css" />
+-  <title>BrainChop — In-Browser 3D MRI Segmentation</title>
++  <title>BrainChop | Experimental corrections</title>
+ </head>
+ 
+ <body>
+@@ -62,6 +46,13 @@
+ 
+     <span class="tb-divider" role="separator" aria-orientation="vertical"></span>
+ 
++    <button id="penBtn" class="tb-btn" type="button" hidden disabled aria-pressed="false"
++      aria-label="Correct segmentation" aria-controls="editTools" aria-keyshortcuts="E P"
++      aria-describedby="penHint">
++      <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true"><path d="M4 16 17 3l4 4-13 13-5 1 1-5ZM14 6l4 4M4 16l4 4"/></svg>
++      <span>Correct</span>
++    </button>
++
+     <!-- Interaction mode (NiiVue DRAG_MODE on secondaryDragMode) -->
+     <div class="segmented segmented-icons" id="dragSegmented" role="group" aria-label="Mouse drag mode">
+       <button type="button" data-drag="3" aria-pressed="false" title="Pan / zoom" aria-label="Pan / zoom">
+@@ -153,8 +144,71 @@
+     </button>
+   </header>
+ 
++  <div id="penHint" role="tooltip" hidden>Press <kbd>E</kbd> to toggle drawing</div>
+   <main id="canvas-container">
+     <canvas id="gl1"></canvas>
++    <svg id="penTrace" aria-hidden="true"><polyline /></svg>
++    <div id="editTools" hidden role="group" aria-label="Local corrections">
++      <button id="undoEdit" type="button" disabled title="Undo last correction (⌘/Ctrl Z)">
++        <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true"><path d="M9 5 3 11l6 6M3 11h11a6 6 0 0 1 6 6v2"/></svg>Undo
++      </button>
++      <button id="tuneBtn" type="button" aria-controls="editPanel" aria-expanded="false">
++        <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true"><path d="M3 7h5m4 0h9M3 17h9m4 0h5"/><circle cx="10" cy="7" r="2"/><circle cx="14" cy="17" r="2"/></svg>Tune
++      </button>
++      <span id="editInfo" role="status"></span>
++    </div>
++    <aside hidden id="editPanel" aria-label="Propagation settings">
++      <div class="tuneHead"><strong>Propagation</strong>
++        <button type="button" id="closeTune" aria-label="Close settings">×</button>
++      </div>
++      <div id="tunePresets" role="group" aria-label="Propagation presets">
++        <button type="button" data-preset="balanced">Balanced</button>
++        <button type="button" data-preset="universal" aria-describedby="learnedHint">Universal</button>
++        <button type="button" data-preset="learned" aria-describedby="learnedHint">Learned</button>
++        <button type="button" data-preset="original">Original</button>
++        <button type="button" data-preset="strong">Strong</button>
++      </div>
++      <div id="universalSettings" hidden>
++        <label for="aggression">Aggressiveness <output id="aggressionValue" for="aggression">50</output></label>
++        <input id="aggression" type="range" min="0" max="100" step="1" value="50" aria-describedby="aggressionScale">
++        <div id="aggressionScale"><span>Pen only</span><button type="button" id="resetAggression">Default 50</button><span>More spread</span></div>
++      </div>
++      <div id="tuneResult">
++        <div id="tuneSummary" role="status"></div>
++        <div id="compareSummary" hidden></div>
++        <div id="footLegend" hidden><span>Pen</span><span>Spread</span></div>
++        <div class="previewCaption" id="balancedCaption" hidden></div>
++        <canvas id="footprint" width="432" height="168" hidden role="img"
++          aria-label="Orthographic projections of the last edit. Gold marks the pen, blue shows additional changes."></canvas>
++        <div id="learnedPreview" hidden>
++          <div class="previewCaption" id="learnedCaption"></div>
++          <canvas id="learnedFootprint" width="432" height="168" role="img"
++            aria-label="Projections of Learned. Gold marks the pen, blue shows additional changes."></canvas>
++        </div>
++        <button type="button" id="centerStroke">Center views on stroke</button>
++      </div>
++      <div id="learnedHint" hidden></div>
++      <div id="growthSettings">
++        <label for="radiusMm">Radius <output id="radiusMmValue"></output></label>
++        <input type="range" min="1" max="12" step="1" id="radiusMm">
++        <label for="strength">Strength <output id="strengthValue"></output></label>
++        <input type="range" min="0.2" max="6" step="0.1" id="strength">
++        <label for="sigma">Feature tolerance <output id="sigmaValue"></output></label>
++        <input type="range" min="0.05" max="0.60" step="0.01" id="sigma" aria-describedby="toleranceHint">
++        <div id="toleranceHint">Higher values admit less similar tissue.</div>
++        <label class="growthSwitch"><input type="checkbox" id="connected">Connected 3D growth</label>
++        <label for="shape">Shape influence <output id="shapeValue"></output></label>
++        <input type="range" min="0" max="2" step="0.1" id="shape" aria-describedby="shapeHint">
++        <div id="shapeHint">Favor voxels surrounded by the chosen label.</div>
++      </div>
++    </aside>
++    <dialog id="labelPicker" aria-labelledby="pickTitle">
++      <div class="pickHeading"><strong id="pickTitle">What should this be?</strong>
++        <button type="button" id="cancelPen" aria-label="Cancel stroke">×</button>
++      </div>
++      <div id="nearbyLabels"></div>
++      <div id="pickHint" class="pickHint"></div>
++    </dialog>
+     <div id="isoHud" class="iso-hud" hidden></div>
+   </main>
+ 
+diff --git a/package-lock.json b/package-lock.json
+index 92fecdd..960ab87 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -12,7 +12,8 @@
+         "@brainchop/core": "^1.1.7",
+         "@niivue/niimath": "^1.4.20261114",
+         "@niivue/niivue": "1.0.0-rc.263",
+-        "@niivue/nv-ext-dcm2niix": "1.0.0-rc.59"
++        "@niivue/nv-ext-dcm2niix": "1.0.0-rc.59",
++        "gl-matrix": "^3.4.4"
+       },
+       "devDependencies": {
+         "@playwright/test": "^1.52.0",
+diff --git a/package.json b/package.json
+index dd0cf0b..938ce85 100644
+--- a/package.json
++++ b/package.json
+@@ -12,6 +12,7 @@
+   },
+   "scripts": {
+     "dev": "vite",
++    "core:local": "npm --prefix ../brainchop-core/js run build:webgpu && cp ../brainchop-core/js/dist/index.js* ../brainchop-core/js/dist/worker.js* node_modules/@brainchop/core/dist/",
+     "build": "vite build",
+     "preview": "vite preview --host 127.0.0.1 --port 4173",
+     "test:unit": "node --test tests/unit/*.test.mjs",
+@@ -22,7 +23,8 @@
+     "@brainchop/core": "^1.1.7",
+     "@niivue/niimath": "^1.4.20261114",
+     "@niivue/niivue": "1.0.0-rc.263",
+-    "@niivue/nv-ext-dcm2niix": "1.0.0-rc.59"
++    "@niivue/nv-ext-dcm2niix": "1.0.0-rc.59",
++    "gl-matrix": "^3.4.4"
+   },
+   "devDependencies": {
+     "@playwright/test": "^1.52.0",
+diff --git a/src/main.js b/src/main.js
+index 1eda943..8062d29 100644
+--- a/src/main.js
++++ b/src/main.js
+@@ -1,3 +1,5 @@
++import * as core from '@brainchop/core'
++import { installCorrections } from './corrections.js'
+ import { NiiVue, DRAG_MODE, SHOW_RENDER, nii2volume, makeLabelLut } from '@niivue/niivue'
+ import { shiny } from '@niivue/niivue/assets/matcaps'
+ import {
+@@ -327,6 +329,7 @@ async function main() {
+ 
+   function setBusy(on) {
+     busy = on
++    corrections.setBusy(on)
+     for (const id of [
+       'modelSelect',
+       'seriesSelect',
+@@ -488,6 +491,7 @@ async function main() {
+   }
+ 
+   function removeOverlaysNoRender() {
++    corrections.reset()
+     resetIsolationState()
+     while (nv.model.volumes.length > 1) {
+       nv.model.removeVolume(nv.model.volumes.length - 1)
+@@ -766,6 +770,24 @@ async function main() {
+     nv.setCrosshairPos(mm)
+   }
+ 
++  const corrections = installCorrections(nv, core, {
++    busy: () => busy,
++    start: () => {
++      if (isolatedLabel !== null) isolateLabel(null)
++    },
++    refresh: async () => {
++      seg.stats = null
++      const { hist, voxelVolMm3, colormap: cm } = seg
++      const names = cm.labels.map((name, i) =>
++        name + '   ' + (hist[i] ? fmtCm3(hist[i] * voxelVolMm3) + ' cm³' : 'Missing'))
++      seg.fullLut.labels = names
++      if (isolatedLabel !== null) isolateLabel(null)
++      await refreshOverlayOnly({ dataChanged: true, allowAffineFastPath: false })
++      nv.drawScene()
++    },
++    error: (err) => showErrorModal('Correction failed', err),
++  })
++
+   // --- Inference via @brainchop/core (worker: true) ---
+   function sanitizeEngineText(text) {
+     return String(text ?? '')
+@@ -968,6 +990,7 @@ async function main() {
+         }
+       } else {
+         const labelOpts = {
++          editable: new URLSearchParams(location.search).get('edit') !== '0',
+           ...baseOptions,
+           ...(urlOpts.legacyCleanup ? { legacyCleanup: true } : {}),
+         }
+@@ -1043,12 +1066,14 @@ async function main() {
+           entry,
+           rawImage: result.image,
+           labels: u8Labels,
++          hist, voxelVolMm3,
+           colormap: cm,
+           fullLut: addedSeg?.colormapLabel ?? fullLut,
+           stats: null,
+         }
+       }
+ 
++      if (seg.kind === 'labels' && result.editCache) corrections.attach(seg, result.editCache)
+       prevOverlayOpacity = opacity
+       await nv.updateGLVolume()
+       const tDisplayEnd = performance.now()
+@@ -1860,6 +1885,7 @@ async function main() {
+     try {
+       const scene = files.find((f) => hasExt(['NVD'], f))
+       if (scene) {
++        corrections.reset()
+         seg = null
+         savedBgOpacity = null
+         resetIsolationState()
+@@ -2226,6 +2252,7 @@ async function main() {
+   // Replacing base volume clears active segmentation state
+   nv.addEventListener('volumeLoaded', () => {
+     if (nv.volumes.length > 1) return
++    corrections.reset()
+     seg = null
+     resetIsolationState()
+     updateActiveModelBadge(null)
+@@ -2242,6 +2269,7 @@ async function main() {
+   window.__brainchop = {
+     get nv() { return nv },
+     get seg() { return seg },
++    get corrections() { return corrections.metrics },
+     get lastRun() { return lastRun },
+     get capabilities() { return capabilityReport },
+     get progressEvents() { return progressEvents },
+@@ -2277,22 +2305,5 @@ async function main() {
+   }
+ }
+ 
+-void main().then(() => {
+-  if (!import.meta.env.PROD) return
+-  try {
+-    if (!('serviceWorker' in navigator)) return
+-    const registerSw = () => {
+-      try {
+-        navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {
+-          // Storage or Service Workers may be disabled by browser privacy settings.
+-        })
+-      } catch {
+-        // Ignore synchronous SecurityError when site storage is blocked.
+-      }
+-    }
+-    if (document.readyState === 'complete') registerSw()
+-    else window.addEventListener('load', registerSw, { once: true })
+-  } catch {
+-    // Ignore synchronous SecurityError when accessing navigator.serviceWorker.
+-  }
+-})
++// This subpage shares an origin with the standalone app. Leave its offline cache alone.
++void main()
+diff --git a/src/style.css b/src/style.css
+index 9d36cbe..f5e1c9d 100644
+--- a/src/style.css
++++ b/src/style.css
+@@ -229,7 +229,8 @@ header {
+ 
+ .tb-btn.active,
+ .tb-icon-btn.active,
+-.tb-icon-btn[aria-pressed="true"] {
++.tb-icon-btn[aria-pressed="true"],
++#penBtn[aria-pressed="true"] {
+   background: #3a424c;
+   border-color: #6b7480;
+   color: #fff;
+@@ -2160,3 +2161,137 @@ body.bc-embed .embed-full-link:hover {
+   background: rgba(59, 130, 246, 0.3);
+   border-color: rgba(147, 197, 253, 0.8);
+ }
++
++header:has(#penBtn:not([hidden])) {
++  overflow-x: auto;
++  scrollbar-width: none;
++}
++@media (max-width: 1240px) {
++  header:has(#penBtn:not([hidden])) .model-select { min-width: 150px; }
++  header #penBtn { padding: 0 7px; }
++  #penBtn span { display: none; }
++}
++@media (max-width: 1000px) {
++  header:has(#penBtn:not([hidden])) { gap: 7px; }
++  header:has(#penBtn:not([hidden])) .tb-btn { padding-inline: 7px; }
++}
++@media (max-width: 360px) {
++  body.nv-narrow header:has(#penBtn:not([hidden])) .model-select { max-width: 150px; }
++}
++#penHint {
++  position: fixed; z-index: 100; pointer-events: none; white-space: nowrap;
++  padding: 7px 10px; border-radius: 7px; border: 1px solid #ffffff30;
++  color: #eef3fb; background: #202329; box-shadow: 0 3px 12px #0007; font-size: 12px;
++}
++#penHint kbd {
++  padding: 1px 5px; font: inherit; font-weight: 600; border-radius: 4px;
++  color: white; background: #3a424c; border: 1px solid #ffffff40;
++}
++#tunePresets [data-preset=learned] { grid-column: 1 / -1; }
++
++/* The pen sits over the gutter between views. Keep the scan visible while choosing. */
++#editTools {
++  position: absolute;
++  z-index: 6;
++  top: 10px;
++  left: 50%;
++  transform: translateX(-50%);
++  display: flex;
++  align-items: center;
++  padding: 3px;
++  background: #202329ed;
++  border: 1px solid #ffffff30;
++  border-radius: 9px;
++  box-shadow: 0 3px 12px #0006;
++  white-space: nowrap;
++}
++#editTools button, #labelPicker button {
++  font-size: 13px; font-weight: 500; line-height: 1.3;
++  font-family: inherit;
++  border-radius: 6px;
++  border: 0;
++  color: #f4f7fc;
++  background: transparent;
++  padding: 8px 10px;
++  display: flex;
++  align-items: center;
++  gap: 7px;
++  cursor: pointer;
++}
++#editTools button:disabled { opacity: .45; cursor: default; }
++#editTools button:hover:enabled, #labelPicker button:hover { background: #ffffff1a; }
++#editTools button[aria-pressed=true] { background: #2563ce; }
++#editTools button:focus-visible, #labelPicker button:focus-visible { outline: 2px solid #93c5fd; }
++#editInfo:not(:empty) { margin: 0 8px; font-size: 12px; color: #cedaef; }
++#penTrace { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 5; }
++#penTrace polyline { fill: none; stroke: white; stroke-width: 2.5; stroke-linejoin: round;
++  stroke-linecap: round; filter: drop-shadow(0 0 2px black); }
++#canvas-container.drawing #gl1 { cursor: crosshair !important; }
++#labelPicker { position: fixed; width: min(280px, 94vw); margin: 0; padding: 8px; border-radius: 10px; }
++#labelPicker::backdrop { background: #0002; backdrop-filter: none; -webkit-backdrop-filter: none; }
++.pickHeading { display: flex; align-items: center; justify-content: space-between; font-size: 14px; padding-left: 10px; }
++#labelPicker #cancelPen { font-size: 21px; line-height: 1; padding: 6px 9px; }
++#nearbyLabels { margin: 5px 0; }
++#nearbyLabels button { width: 100%; text-align: left; min-height: 36px; }
++#nearbyLabels span { width: 14px; height: 14px; border: 1px solid #ffffff70; border-radius: 3px; flex: none; }
++.pickHint { font-size: 12px; color: #bbc5d4; border-top: 1px solid #ffffff20; padding: 10px 10px 4px; }
++@media(max-width: 720px) {
++  #editTools { top: 46px; }
++  #editTools button { padding: 8px; }
++  #editInfo:not(:empty) { margin: 0 4px; }
++}
++
++#editPanel {
++  position: absolute; top: 10px; right: 10px; z-index: 7;
++  width: min(246px, calc(100% - 20px)); box-sizing: border-box;
++  max-height: calc(100% - 20px); overflow-y: auto;
++  padding: 12px 14px 14px; border-radius: 11px; background: #202329f7;
++  border: 1px solid #ffffff30; color: #eef3fb; box-shadow: 0 6px 26px #0006;
++  font-size: 12px; line-height: 1.4; font-variant-numeric: tabular-nums;
++}
++#editPanel button { color: inherit; background: #ffffff10; font: inherit; font-weight: 500;
++  padding: 6px 5px; border: none; border-radius: 5px; cursor: pointer; }
++#editPanel button:hover { background: #ffffff20; }
++#editPanel button[aria-pressed=true] { background: #2563ce; }
++.tuneHead, #editPanel label { display: flex; justify-content: space-between; align-items: center; }
++.tuneHead { font-size: 14px; }
++#editPanel #closeTune { background: transparent; font-size: 22px; line-height: 1; padding: 0 5px; }
++#tunePresets { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin: 10px 0; }
++#editPanel button:disabled { opacity: .5; cursor: default; background: #ffffff08; }
++#editPanel button:focus-visible { outline: 2px solid #93c5fd; }
++#learnedHint { margin-top: 10px; color: #b9c6d7; font-size: 11px; }
++#compareSummary { color: #a5ceff; margin-top: 6px; text-wrap: balance; }
++#growthSettings { margin-top: 12px; padding-top: 2px; border-top: 1px solid #ffffff22; }
++#editPanel label { margin-top: 10px; font-weight: 500; }
++#editPanel output { color: #a5ceff; }
++#editPanel input[type=range] {
++  width: 100%; display: block; margin: 3px 0 0; accent-color: #73aeff; cursor: pointer;
++}
++#aggressionScale {
++  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; font-size: 11px; color: #b9c6d7;
++}
++#aggressionScale span:last-child { text-align: right; }
++#editPanel #resetAggression { color: #a5ceff; padding: 3px 6px; }
++#editPanel .growthSwitch { margin: 13px 0; gap: 7px; justify-content: start; cursor: pointer; }
++.growthSwitch input { accent-color: #457fed; margin: 0; width: 15px; height: 15px; }
++#shapeHint, #toleranceHint { color: #afbaca; font-size: 11px; margin-top: 4px; }
++#editPanel:has(#shape:disabled) :is([for=shape], #shapeHint) { opacity: .5; }
++#tuneResult { margin-top: 10px; }
++#tuneSummary { color: #c9d8ee; white-space: pre-line; }
++#centerStroke { width: 100%; margin-top: 10px; }
++@media(max-width: 970px) {
++  #editPanel { top: 58px; max-height: calc(100% - 68px); }
++}
++@media(max-width: 720px) {
++  #editPanel { top: 92px; max-height: calc(100% - 102px); }
++  #editTools { flex-wrap: wrap; justify-content: center; width: max-content; max-width: 95%; }
++}
++#footLegend { display: flex; justify-content: center; gap: 14px; margin: 10px 0 6px; font-size: 11px; }
++#footLegend span::before { content: ''; display: inline-block; background: #ffbd63;
++  width: 9px; height: 9px; margin-right: 5px; border-radius: 2px; }
++#footLegend span + span::before { background: #69b8ff; }
++.previewCaption { margin: 8px 3px 5px; color: #c9d8ee; font-size: 12px; font-weight: 600; }
++.activePreview { color: #97caff; }
++.activePreview::after { content: 'On scan'; float: right; font-weight: 400; }
++#footprint, #learnedFootprint { width: 100%; height: auto; display: block; position: static; }
++#nearbyLabels small { margin-left: auto; color: #b9c6d7; }

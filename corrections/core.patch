@@ -1,0 +1,419 @@
+diff --git a/js/src/index.ts b/js/src/index.ts
+index 85c052c..2e845a8 100644
+--- a/js/src/index.ts
++++ b/js/src/index.ts
+@@ -25,6 +25,8 @@ import type {
+   Backend, ModelInfo, ModelName, SegmentOptions, SegmentResult, TissueOptions, TissueResult, TissueMaps,
+ } from './types.js'
+ 
++export { createLocalEditor, editCacheBytes } from './webgpu/edits.js'
++export type { LocalEditCache, LocalEditOptions } from './webgpu/edits.js'
+ export { BrainchopError } from './error.js'
+ export type { BrainchopErrorCode } from './error.js'
+ export {
+@@ -247,7 +249,7 @@ async function runInWorker(
+   input: Uint8Array,
+   options: SegmentOptions,
+   tissueMode = false,
+-): Promise<{ image: ArrayBuffer; mask?: ArrayBuffer; tissues?: TissueMaps; elapsedMs: number; backend: Backend }> {
++): Promise<{ image: ArrayBuffer; mask?: ArrayBuffer; tissues?: TissueMaps; elapsedMs: number; backend: Backend; editCache?: SegmentResult['editCache'] }> {
+   if (typeof Worker === 'undefined')
+     throw new BrainchopError('unsupported-option',
+       'this environment has no Worker; run with worker: false')
+@@ -257,7 +259,7 @@ async function runInWorker(
+     : 'bundled'
+ 
+   const executeJob = async (): Promise<{
+-    image: ArrayBuffer; mask?: ArrayBuffer; tissues?: TissueMaps; elapsedMs: number; backend: Backend
++    image: ArrayBuffer; mask?: ArrayBuffer; tissues?: TissueMaps; elapsedMs: number; backend: Backend; editCache?: SegmentResult['editCache']
+   }> => {
+     if (singletonWorker && singletonWorker.key !== workerKey) {
+       terminateSingletonWorker()
+@@ -307,7 +309,7 @@ async function runInWorker(
+           }
+           if (message.type === 'done') {
+             resolve({
+-              image: message.image, mask: message.mask, tissues: message.tissues,
++              image: message.image, mask: message.mask, editCache: message.editCache, tissues: message.tissues,
+               elapsedMs: message.elapsedMs, backend: message.backend,
+             })
+             return
+@@ -565,6 +567,7 @@ async function segmentInternal(
+       image: out.image, elapsedMs: out.elapsedMs, backend: out.backend,
+       ranInWorker: true,
+     }
++    if (out.editCache) result.editCache = out.editCache
+     if (out.mask) result.mask = out.mask
+     if (out.tissues) result.tissues = out.tissues
+     return result
+@@ -592,6 +595,7 @@ async function segmentInternal(
+   // --- Pure-JS WebGPU V4 path (zero WASM!) ---------------------------------
+   if (backend === 'webgpu') {
+     const req = {
++      editable: options.editable,
+       model: options.model,
+       input: bytes,
+       device,
+@@ -633,6 +637,7 @@ async function segmentInternal(
+         backend: 'webgpu',
+         ranInWorker: false,
+       }
++      if (res.editCache) segmented.editCache = res.editCache
+       if (res.mask) segmented.mask = await pack(res.mask)
+       return segmented
+     } catch (err) {
+diff --git a/js/src/types.ts b/js/src/types.ts
+index a6a3708..e6a1eb5 100644
+--- a/js/src/types.ts
++++ b/js/src/types.ts
+@@ -86,6 +86,8 @@ export interface ModelInfo {
+ export interface LabelColormap { R: number[]; G: number[]; B: number[]; labels: string[] }
+ 
+ export interface SegmentOptions {
++  /** Experimental. Capture compact final features for local edits on WebGPU label models. */
++  editable?: boolean
+   /** Which model to run. Required. */
+   model: ModelName
+   /** Treat the input as CT and convert Hounsfield to Cormack units. */
+@@ -166,6 +168,8 @@ export interface SegmentOptions {
+ }
+ 
+ export interface SegmentResult {
++  /** Present when editable feature capture succeeded. */
++  editCache?: import('./webgpu/edits.js').LocalEditCache
+   /** The segmentation, as a NIfTI file image. */
+   image: ArrayBuffer
+   /** The binary brain mask, present only when `mask` was requested. */
+diff --git a/js/src/webgpu/meshnet_fast_v4_runner.d.ts b/js/src/webgpu/meshnet_fast_v4_runner.d.ts
+index 9fe9219..0d8ec6e 100644
+--- a/js/src/webgpu/meshnet_fast_v4_runner.d.ts
++++ b/js/src/webgpu/meshnet_fast_v4_runner.d.ts
+@@ -13,6 +13,7 @@ export interface V4ExecuteFn {
+     },
+   ): Promise<Array<Uint8Array | Float32Array>>
+   dispose: (opts?: { keepSharedWorkspace?: boolean }) => void
++  editSource: () => import('./edit-cache.js').Source
+   gpuBytes: () => number
+   __v4Plan: () => V4ExecutionPlan
+   kernels: string
+diff --git a/js/src/webgpu/meshnet_fast_v4_runner.js b/js/src/webgpu/meshnet_fast_v4_runner.js
+index f5869ff..964a615 100644
+--- a/js/src/webgpu/meshnet_fast_v4_runner.js
++++ b/js/src/webgpu/meshnet_fast_v4_runner.js
+@@ -4970,7 +4970,7 @@ ${buildClassifierLoopsWgsl({
+   };
+ }
+ 
+-async function setupNetLowMem128(device, d, packed, hasF16, subgroupMode, modelEntry, probCfg, plan) {
++async function setupNetLowMem128(device, d, packed, hasF16, subgroupMode, modelEntry, probCfg, plan, classifier) {
+   const nvox = DIM * DIM * DIM;
+   const outBufBytes = probCfg ? nvox * 4 : nvox;
+   const numConvs = d.dilations.length;
+@@ -5210,6 +5210,7 @@ async function setupNetLowMem128(device, d, packed, hasF16, subgroupMode, modelE
+     bandUboHost[o + 7] = 0;
+   };
+ 
++  let editStrips;
+   async function execute(volume, ioOpts) {
+     if (volume.length !== nvox) {
+       throw new Error(`meshnet_fast_v4 expected ${nvox} voxels, got ${volume.length}`);
+@@ -5226,6 +5227,7 @@ async function setupNetLowMem128(device, d, packed, hasF16, subgroupMode, modelE
+     const info = prepRes.info;
+ 
+     const schedule = computeConeSchedule(headRowHost, info, d.dilations, useCone);
++    editStrips = schedule.clsStrips ?? undefined;
+ 
+     // Pre-bucket per-layer strip schedules into 32-slice Z-bands and populate bandUboHost ONCE
+     const bandPlans = new Array(numConvs);
+@@ -5815,6 +5817,12 @@ async function setupNetLowMem128(device, d, packed, hasF16, subgroupMode, modelE
+   };
+   execute.gpuBytes = () => ws.bytes + ownedAlloc.getBytes();
+   execute.__passCategories = [];
++  execute.editSource = () => ({
++    device, channels: d.chan, weights: classifier.w, bias: classifier.bias,
++    activation: getActivationWgsl(d.activation), strips: editStrips,
++    inputs: [act8_0, act8_1, momBuf, act8_2, act8_3, stageBuf], scratch: [inpBuf, labels8Buf, readbackBuf],
++    inferenceBytes: execute.gpuBytes(),
++  });
+   execute.__coneInfo = () => ({ paddedVox, actMiB: actQBytes / 1048576, mode: 'LowMem128' });
+   execute.__v4Plan = () => plan;
+   execute.kernels = 'v4-int8';
+@@ -5865,6 +5873,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
+     byKey.set(weightMemoKey, memo);
+   }
+   const { d, packed } = memo;
++  const { classifier } = memo.desc;
+   const probCfg = modelEntry?.outputType === 'probability' ? tissueProbabilityConfig(modelEntry, d.nclass) : null;
+ 
+   const hasF16 = !!device.features?.has?.('shader-f16') && !modelEntry?.disableF16;
+@@ -5895,7 +5904,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
+   console.info(formatV4PlanDiagnostic(plan, d));
+ 
+   if (plan.layout === 'LowMem128' && d.cs >= 8 && d.cs % 4 === 0) {
+-    return setupNetLowMem128(device, d, packed, hasF16, subgroupMode, modelEntry, probCfg, plan);
++    return setupNetLowMem128(device, d, packed, hasF16, subgroupMode, modelEntry, probCfg, plan, classifier);
+   }
+   if (actBytes > maxAllowed || outBufBytes > maxAllowed) {
+     const needMiB = Math.max(actBytes, outBufBytes) >>> 20;
+@@ -6170,6 +6179,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
+   const prepTmpF32 = new Float32Array(prepTmpU32.buffer);
+   const u4Tmp = new Uint32Array(4);
+ 
++  let editStrips;
+   async function execute(volume, ioOpts) {
+     if (volume.length !== nvox) {
+       throw new Error(`meshnet_fast_v4 expected ${nvox} voxels, got ${volume.length}`);
+@@ -6186,6 +6196,7 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
+     const info = prepRes.info;
+ 
+     const schedule = computeConeSchedule(headRowHost, info, d.dilations, useCone);
++    editStrips = schedule.clsStrips ?? undefined;
+     let execMode = plan.execMode === 'calibrate' && device.__v4WinCalibrated
+       ? (device.__v4WinFast ? 'pipelined' : 'paced')
+       : plan.execMode;
+@@ -6678,6 +6689,12 @@ async function setupNetInner(device, safetensorBytes, callbackUI, modelEntry = {
+   };
+   execute.gpuBytes = () => ws.bytes + ownedAlloc.getBytes();
+   execute.__passCategories = [];
++  execute.editSource = () => ({
++    device, channels: d.chan, weights: classifier.w, bias: classifier.bias,
++    activation: getActivationWgsl(d.activation), strips: editStrips,
++    inputs: [y8_0, y8_1, momMainBuf, momStatsBuf], scratch: [inpBuf, labels8Buf, readbackBuf],
++    inferenceBytes: execute.gpuBytes(),
++  });
+   execute.__coneInfo = () => ({ paddedVox, actMiB: actBytes / 1048576 });
+   execute.__v4Plan = () => plan;
+   execute.kernels = 'v4-int8';
+diff --git a/js/src/webgpu/pipeline.ts b/js/src/webgpu/pipeline.ts
+index 73bc07c..d042d12 100644
+--- a/js/src/webgpu/pipeline.ts
++++ b/js/src/webgpu/pipeline.ts
+@@ -38,6 +38,8 @@ import {
+   executeWithWebGpuSafeModeRetry,
+   formatV4PlanDiagnostic,
+ } from './gpu-compatibility.js'
++import { captureFeatures, type EditCache } from './edit-cache.js'
++import type { LocalEditCache } from './edits.js'
+ import { setupNet, releaseV4Workspace, type V4ExecuteFn } from './meshnet_fast_v4_runner.js'
+ 
+ /** Set by esbuild from js/package.json; falls back when run unbundled in tests. */
+@@ -344,6 +346,7 @@ function createProgressReporter(onProgress?: (event: ProgressEvent) => void) {
+ }
+ 
+ export interface WebGpuSegmentRequest {
++  editable?: boolean
+   model: ModelName
+   /** Uncompressed NIfTI-1 bytes. */
+   input: Uint8Array
+@@ -365,6 +368,7 @@ export interface WebGpuSegmentRequest {
+ }
+ 
+ export interface WebGpuSegmentResult {
++  editCache?: LocalEditCache
+   image: Uint8Array
+   mask?: Uint8Array
+   elapsedMs: number
+@@ -379,6 +383,7 @@ export interface WebGpuTissuesResult {
+ }
+ 
+ async function runV4Inference(params: {
++  editable?: boolean
+   canonical: CanonicalModelName
+   model: ModelName
+   weightBytes: Uint8Array
+@@ -394,7 +399,7 @@ async function runV4Inference(params: {
+   log: string[]
+   record: (line: string) => void
+   reportProgress: ReturnType<typeof createProgressReporter>
+-}): Promise<{ outputs: Array<Uint8Array | Float32Array>; device: GPUDevice }> {
++}): Promise<{ outputs: Array<Uint8Array | Float32Array>; device: GPUDevice; editCache?: EditCache }> {
+   const {
+     canonical,
+     model,
+@@ -430,6 +435,7 @@ async function runV4Inference(params: {
+     let oomScopeOpen = false
+     let execute: V4ExecuteFn | null = null
+     let timer: ReturnType<typeof setTimeout> | undefined
++    let editCache: EditCache | undefined
+     let succeeded = false
+     let timedOut = false
+     let settled = false
+@@ -469,6 +475,14 @@ async function runV4Inference(params: {
+           },
+         })
+ 
++        if (params.editable && outputs[0] instanceof Uint8Array) {
++          try {
++            editCache = await captureFeatures(outputs[0], execute.editSource())
++            if (!editCache) record('[WebGPU] Skipping oversized or empty edit cache')
++          } catch (error) {
++            record('[WebGPU] Feature capture unavailable: ' + String(error))
++          }
++        }
+         reportProgress('inference', 0.85, {
+           layer: totalLayers,
+           totalLayers,
+@@ -521,7 +535,7 @@ async function runV4Inference(params: {
+       }
+ 
+       succeeded = true
+-      return { outputs, device: dev }
++      return { outputs, device: dev, editCache }
+     } catch (error) {
+       settled = true
+       if (oomScopeOpen) {
+@@ -543,7 +557,7 @@ async function runV4Inference(params: {
+       // For PVE (`tissueMode`), release the pooled WebGPU workspace immediately
+       // after readback (~680-1,050 MiB unified RAM) before CPU CAT-lite fitting
+       // and 4-volume encoding run, preventing iOS WebKit Jetsam tab reloads.
+-      const keepWorkspace = succeeded && !tissueMode
++      const keepWorkspace = succeeded && !tissueMode && !params.editable
+       const exec = execute as V4ExecuteFn | null
+       if (exec) {
+         try {
+@@ -711,7 +725,8 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
+   // 4. Fetch weights & run V4 WebGPU inference
+   const weightBytes = await weightsPromise
+   const segDescrip = `brainchop ${BC_VERSION} ${canonical}/${await sha256Prefix8(weightBytes)} webgpu`
+-  const { outputs, device: usedDevice } = await runV4Inference({
++  const { outputs, device: usedDevice, editCache } = await runV4Inference({
++    editable: request.editable && canonical !== 'mindgrab',
+     canonical,
+     model: request.model,
+     weightBytes,
+@@ -949,7 +964,12 @@ export async function runWebGpuSegment(request: WebGpuSegmentRequest): Promise<W
+ 
+     const elapsedMs = performance.now() - started
+     reportProgress('complete', 1.0, { message: 'Done' })
+-    return { image: imageBytes, elapsedMs }
++    const inverse = editCache && invertAffine4x4(conformed.affine)
++    const grid = request.saveConform ? conformed.affine : orig.header.stoXyz
++    return { image: imageBytes, elapsedMs, editCache: editCache && inverse ? {
++      ...editCache, model: canonical, dims: request.saveConform ? [256,256,256] : origDims,
++      transform: mulAffine4x4(inverse, grid),
++    } : undefined }
+   } catch (err) {
+     // Release pooled GPU workspace on any post-inference failure so callers
+     // holding a custom GPUDevice observe zero leaked live buffers.
+diff --git a/js/src/worker.ts b/js/src/worker.ts
+index 796673d..3374711 100644
+--- a/js/src/worker.ts
++++ b/js/src/worker.ts
+@@ -18,7 +18,7 @@ import {
+ } from './webgpu/gpu-compatibility.js'
+ import { disposeWebGpuResources } from './webgpu/pipeline.js'
+ import type {
+-  Backend, ProgressEvent, SegmentOptions, TissueOptions, TissueMaps,
++  Backend, ProgressEvent, SegmentResult, SegmentOptions, TissueOptions, TissueMaps,
+ } from './types.js'
+ 
+ /** Main-thread hints forwarded into the worker (where DOM/localStorage are absent). */
+@@ -48,7 +48,7 @@ export type WorkerResponse =
+       payload?: Record<string, unknown>
+     }
+   | { type: 'backend-health'; webgpuUnhealthy: boolean; webgl2Unhealthy: boolean }
+-  | { type: 'done'; image: ArrayBuffer; mask?: ArrayBuffer; tissues?: TissueMaps; elapsedMs: number
++  | { type: 'done'; editCache?: SegmentResult['editCache']; image: ArrayBuffer; mask?: ArrayBuffer; tissues?: TissueMaps; elapsedMs: number
+       backend: Backend }
+   | { type: 'error'; code: string; message: string; log?: string[]; resetWorker?: boolean }
+ 
+@@ -92,10 +92,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
+     // a 16 MB conformed volume is worth not duplicating. The INPUT is never
+     // transferred in the other direction -- see the note in index.ts.
+     const transfer: Transferable[] = [result.image]
++    const editCache = 'editCache' in result ? result.editCache : undefined
++    if (editCache) transfer.push(editCache.features.buffer, editCache.classifier.buffer, editCache.spans.buffer)
+     if (result.mask) transfer.push(result.mask)
+     if (tissue) transfer.push(tissue.tissues.wm, tissue.tissues.csf, tissue.tissues.brain)
+     post({
+-      type: 'done', image: result.image, mask: result.mask, tissues: tissue?.tissues,
++      type: 'done', editCache, image: result.image, mask: result.mask, tissues: tissue?.tissues,
+       elapsedMs: result.elapsedMs, backend: result.backend,
+     }, transfer)
+   } catch (error) {
+diff --git a/js/test/webgpu_v4_unit.test.mjs b/js/test/webgpu_v4_unit.test.mjs
+index 3d2d37a..d149897 100644
+--- a/js/test/webgpu_v4_unit.test.mjs
++++ b/js/test/webgpu_v4_unit.test.mjs
+@@ -2119,3 +2119,81 @@ test('checkSupport/acquireDevice timeouts, auto failover on device-lost (null/re
+     try { rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+   }
+ })
++
++import { featureSpans } from '../src/webgpu/edit-cache.ts'
++import { featureOffset, neighborhood, buildGraph } from '../src/webgpu/edits.ts'
++
++test('editable cache follows the X/Z transpose, native affine and classifier strips', () => {
++  const labels = new Uint8Array(256 ** 3)
++  labels[13 + 256 * 25 + 65536 * 180] = 14
++  const { spans, count } = featureSpans(labels)
++  assert.equal(count, 11 ** 3)
++  const cache = {
++    spans, channels:16, dims:[32,32,32],
++    transform:[-1,0,0,20, 0,1,0,20, 0,0,2,160, 0,0,0,1],
++  }
++  const center = 7+32*5+1024*10
++  assert.equal(featureOffset(cache,center), 665*16)
++  assert.equal(featureOffset(cache,center+3*1024),-1)
++  assert.equal(featureSpans(labels,new Uint32Array([(13<<8)|6])).count,4*11)
++  assert.equal(featureSpans(labels,new Uint32Array([])).count,0)
++  const selected = neighborhood(cache,[center])
++  assert.equal(selected[0],center)
++  assert.ok(selected.includes(center+2*1024+3))
++  assert.ok(!selected.includes(center+2*1024+4))
++  assert.ok(!selected.includes(center+3*1024))
++})
++
++test('edit neighborhood is a bounded sphere with unique marks first, no row wrap', () => {
++  const cache = {dims:[24,24,24],transform:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}
++  const i = 12+24*12+24*24*12
++  assert.equal(neighborhood(cache,[i]).length,515)
++  const a=neighborhood(cache,[24,25,24])
++  assert.deepEqual(a.slice(0,2),[24,25])
++  assert.ok(!a.includes(23))
++  assert.equal(new Set(a).size,a.length)
++  assert.throws(()=>neighborhood(cache,[-1]))
++  assert.throws(()=>neighborhood(cache,[]))
++})
++
++test('connected propagation links only face neighbors and uses physical radius and prior pins', () => {
++  const cache = {dims:[12,12,12], transform:[1,0,0,0, 0,1,0,0, 0,0,2,0, 0,0,0,1]}
++  const options = {radiusMm:2, labelAt:i=>i===1 ? 2 : 1, pinned:i=>i===12}
++  const {indices,graph} = buildGraph(cache,[0,11],2,options)
++  assert.equal(graph[0],indices.length)
++  assert.equal(indices[graph[1]],1)
++  assert.equal(indices[graph[3]],12)
++  assert.equal(indices[graph[5]],144)
++  assert.equal(graph[8+1],indices.length)
++  assert.equal(graph[8*graph[1]+6]&1,1)
++  assert.equal(graph[8*graph[3]+6]&2,2)
++  assert.equal(new Float32Array(graph.buffer)[8*graph[5]+7],4)
++  assert.ok(!indices.includes(145))
++  assert.throws(()=>neighborhood(cache,[0],13))
++})
++
++import { connected as learnedConnected, learnedLabels, learnedModel, learnedShader } from '../src/webgpu/learned.js'
++
++test('Learned uses the frozen MindMap Fast model and blocks islands across earlier strokes', () => {
++  assert.deepEqual(learnedLabels, [1,2,3,8,9,14])
++  assert.equal(learnedModel.weights.length,1891)
++  assert.equal(learnedModel.cutoff,0.1)
++  assert.match(learnedShader(learnedModel),/fn evaluate/)
++  const cache={dims:[5,1,1],transform:[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]}
++  const {indices,graph}=buildGraph(cache,[0],1,{radiusMm:6,labelAt:i=>i===1?1:2,pinned:i=>i===3})
++  for(let i=0;i<5;i++) graph[8*i+6]|=4
++  const score=new Float32Array([-1,-1,1,1,1])
++  assert.deepEqual(learnedConnected(indices,graph,[0],score,learnedModel.cutoff),[0,1,2])
++  graph[6]&=~4
++  assert.deepEqual(learnedConnected(indices,graph,[0],score,learnedModel.cutoff),[0])
++})
++
++import { universalCutoff, universalModel } from '../src/webgpu/learned.js'
++
++test('Universal keeps the original midpoint and relaxes the cutoff as aggression increases', () => {
++  assert.equal(universalCutoff(), universalModel.cutoff)
++  assert.equal(universalCutoff(50), 0.1)
++  assert.equal(universalCutoff(0), 1)
++  for (let i = 1; i <= 100; i++) assert.ok(universalCutoff(i) < universalCutoff(i - 1))
++  for (const bad of [-1, 101, NaN, Infinity]) assert.throws(() => universalCutoff(bad), RangeError)
++})
