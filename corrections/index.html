@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#1e2024" />
+  <meta name="robots" content="noindex" />
+  <meta name="description" content="Test local 3D segmentation corrections. Press E to draw on a slice and compare how the edit spreads." />
+
+  <!-- PWA manifest & icons -->
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/x-icon" href="./favicon.ico" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+
+  <title>BrainChop | Experimental corrections</title>
+  <script type="module" crossorigin src="./assets/index-NcypD5iX.js"></script>
+  <link rel="modulepreload" crossorigin href="./assets/brainchop-core-BKWSsrI6.js">
+  <link rel="modulepreload" crossorigin href="./assets/vendor-niivue-CMdYJbTB.js">
+  <link rel="stylesheet" crossorigin href="./assets/index-DzoSrgjx.css">
+</head>
+
+<body>
+  <header>
+    <!-- Opacity: two mini sliders stacked to save horizontal space -->
+    <div class="opacity-stack" title="Layer opacity">
+      <div class="opacity-row">
+        <span class="opacity-label" aria-hidden="true">BG</span>
+        <input type="range" min="0" max="1" step="0.05" value="1" class="mini-slider" id="opacitySlider0"
+          aria-label="Background opacity" />
+      </div>
+      <div class="opacity-row">
+        <span class="opacity-label" aria-hidden="true">OVL</span>
+        <input type="range" min="0" max="1" step="0.05" value="0.5" class="mini-slider" id="opacitySlider1"
+          aria-label="Overlay opacity" />
+      </div>
+    </div>
+
+    <span class="tb-divider" role="separator" aria-orientation="vertical"></span>
+
+    <!-- Model selector -->
+    <select id="modelSelect" class="model-select" aria-label="Segmentation model"
+      title="Choose a segmentation model to run">
+      <option value="" disabled selected hidden>Run Segmentation Model</option>
+    </select>
+    <select id="seriesSelect" class="model-select series-select" aria-label="DICOM series"
+      title="Choose a converted DICOM series" hidden></select>
+
+    <span class="tb-divider" role="separator" aria-orientation="vertical"></span>
+
+    <button id="penBtn" class="tb-btn" type="button" hidden disabled aria-pressed="false"
+      aria-label="Correct segmentation" aria-controls="editTools" aria-keyshortcuts="E P"
+      aria-describedby="penHint">
+      <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true"><path d="M4 16 17 3l4 4-13 13-5 1 1-5ZM14 6l4 4M4 16l4 4"/></svg>
+      <span>Correct</span>
+    </button>
+
+    <!-- Interaction mode (NiiVue DRAG_MODE on secondaryDragMode) -->
+    <div class="segmented segmented-icons" id="dragSegmented" role="group" aria-label="Mouse drag mode">
+      <button type="button" data-drag="3" aria-pressed="false" title="Pan / zoom" aria-label="Pan / zoom">
+        <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+          <path d="M12 2v20M2 12h20" />
+          <path d="M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3" />
+        </svg>
+      </button>
+      <button type="button" data-drag="1" aria-pressed="false" title="Brightness / contrast"
+        aria-label="Brightness / contrast">
+        <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor" stroke="none" />
+        </svg>
+      </button>
+      <button type="button" data-drag="2" aria-pressed="false" title="Measure a distance"
+        aria-label="Measure a distance">
+        <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+          <rect x="2.5" y="8.5" width="19" height="7" rx="1" />
+          <path d="M7 8.5v3M11 8.5v4M15 8.5v3M19 8.5v3" />
+        </svg>
+      </button>
+      <button type="button" data-drag="4" class="active" aria-pressed="true" title="Drag to reslice in 3D"
+        aria-label="Reslice in 3D">
+        <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+          <path d="M12 2.5l8.5 4.9v9.2L12 21.5l-8.5-4.9V7.4z" />
+          <path d="M12 12v9.5M3.5 7l8.5 5 8.5-5" />
+        </svg>
+      </button>
+    </div>
+
+    <!-- 3D shading toggle -->
+    <button type="button" id="shadingBtn" class="tb-icon-btn" aria-pressed="false"
+      title="Shiny 3D shading (matcap lighting in the render view)" aria-label="Shiny 3D shading">
+      <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+        <circle cx="12" cy="12" r="8.5" />
+        <circle cx="9.2" cy="9.2" r="2.2" fill="currentColor" stroke="none" />
+      </svg>
+    </button>
+
+    <!-- Reset view (hidden on narrow mobile where floating pane switcher carries ⟲) -->
+    <button type="button" id="resetViewBtn" class="tb-icon-btn"
+      title="Reset view (zoom, pan, 3D angle, and contrast)" aria-label="Reset view">
+      <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+        <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+        <path d="M3 3v5h5" />
+      </svg>
+    </button>
+
+    <span class="tb-flex"></span>
+
+    <!-- Local file I/O & outputs -->
+    <button type="button" id="openBtn" class="tb-btn"
+      title="Open local NIfTI, scene (.nvd), or DICOM — processed on-device, never uploaded">
+      <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+        <path d="M3 7a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.5.7L12 7h7a2 2 0 0 1 2 2v1" />
+        <path d="M3 10.5h18l-1.5 7.2a2 2 0 0 1-2 1.6H5.2a2 2 0 0 1-2-1.7L3 7z" />
+      </svg>Open
+    </button>
+    <button type="button" id="saveBtn" class="tb-btn" title="Save segmentation, input, or scene">
+      <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+        <path d="M12 3v12" />
+        <path d="M7 11l5 5 5-5" />
+        <path d="M4 21h16" />
+      </svg>Save
+    </button>
+    <button type="button" id="saveStatsBtn" class="tb-btn"
+      title="Per-region volume and intensity statistics, viewable and exportable as CSV">
+      <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+        <path d="M5 21V10" />
+        <path d="M12 21V4" />
+        <path d="M19 21v-7" />
+      </svg>Stats
+    </button>
+
+    <span class="tb-divider" role="separator" aria-orientation="vertical"></span>
+
+    <button type="button" id="diagnosticsBtn" class="tb-icon-btn" title="Diagnostics" aria-label="Diagnostics">
+      <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+        <path d="M4 12h4l2 5 4-10 2 5h4" />
+      </svg>
+    </button>
+    <button type="button" id="aboutBtn" class="tb-icon-btn" title="About BrainChop" aria-label="About BrainChop">
+      <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 11v5" />
+        <path d="M12 7.5v.5" />
+      </svg>
+    </button>
+  </header>
+
+  <div id="penHint" role="tooltip" hidden>Press <kbd>E</kbd> to toggle drawing</div>
+  <main id="canvas-container">
+    <canvas id="gl1"></canvas>
+    <svg id="penTrace" aria-hidden="true"><polyline /></svg>
+    <div id="editTools" hidden role="group" aria-label="Local corrections">
+      <button id="undoEdit" type="button" disabled title="Undo last correction (⌘/Ctrl Z)">
+        <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true"><path d="M9 5 3 11l6 6M3 11h11a6 6 0 0 1 6 6v2"/></svg>Undo
+      </button>
+      <button id="tuneBtn" type="button" aria-controls="editPanel" aria-expanded="false">
+        <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true"><path d="M3 7h5m4 0h9M3 17h9m4 0h5"/><circle cx="10" cy="7" r="2"/><circle cx="14" cy="17" r="2"/></svg>Tune
+      </button>
+      <span id="editInfo" role="status"></span>
+    </div>
+    <aside hidden id="editPanel" aria-label="Propagation settings">
+      <div class="tuneHead"><strong>Propagation</strong>
+        <button type="button" id="closeTune" aria-label="Close settings">×</button>
+      </div>
+      <div id="tunePresets" role="group" aria-label="Propagation presets">
+        <button type="button" data-preset="balanced">Balanced</button>
+        <button type="button" data-preset="universal" aria-describedby="learnedHint">Universal</button>
+        <button type="button" data-preset="learned" aria-describedby="learnedHint">Learned</button>
+        <button type="button" data-preset="original">Original</button>
+        <button type="button" data-preset="strong">Strong</button>
+      </div>
+      <div id="universalSettings" hidden>
+        <label for="aggression">Aggressiveness <output id="aggressionValue" for="aggression">50</output></label>
+        <input id="aggression" type="range" min="0" max="100" step="1" value="50" aria-describedby="aggressionScale">
+        <div id="aggressionScale"><span>Pen only</span><button type="button" id="resetAggression">Default 50</button><span>More spread</span></div>
+      </div>
+      <div id="tuneResult">
+        <div id="tuneSummary" role="status"></div>
+        <div id="compareSummary" hidden></div>
+        <div id="footLegend" hidden><span>Pen</span><span>Spread</span></div>
+        <div class="previewCaption" id="balancedCaption" hidden></div>
+        <canvas id="footprint" width="432" height="168" hidden role="img"
+          aria-label="Orthographic projections of the last edit. Gold marks the pen, blue shows additional changes."></canvas>
+        <div id="learnedPreview" hidden>
+          <div class="previewCaption" id="learnedCaption"></div>
+          <canvas id="learnedFootprint" width="432" height="168" role="img"
+            aria-label="Projections of Learned. Gold marks the pen, blue shows additional changes."></canvas>
+        </div>
+        <button type="button" id="centerStroke">Center views on stroke</button>
+      </div>
+      <div id="learnedHint" hidden></div>
+      <div id="growthSettings">
+        <label for="radiusMm">Radius <output id="radiusMmValue"></output></label>
+        <input type="range" min="1" max="12" step="1" id="radiusMm">
+        <label for="strength">Strength <output id="strengthValue"></output></label>
+        <input type="range" min="0.2" max="6" step="0.1" id="strength">
+        <label for="sigma">Feature tolerance <output id="sigmaValue"></output></label>
+        <input type="range" min="0.05" max="0.60" step="0.01" id="sigma" aria-describedby="toleranceHint">
+        <div id="toleranceHint">Higher values admit less similar tissue.</div>
+        <label class="growthSwitch"><input type="checkbox" id="connected">Connected 3D growth</label>
+        <label for="shape">Shape influence <output id="shapeValue"></output></label>
+        <input type="range" min="0" max="2" step="0.1" id="shape" aria-describedby="shapeHint">
+        <div id="shapeHint">Favor voxels surrounded by the chosen label.</div>
+      </div>
+    </aside>
+    <dialog id="labelPicker" aria-labelledby="pickTitle">
+      <div class="pickHeading"><strong id="pickTitle">What should this be?</strong>
+        <button type="button" id="cancelPen" aria-label="Cancel stroke">×</button>
+      </div>
+      <div id="nearbyLabels"></div>
+      <div id="pickHint" class="pickHint"></div>
+    </dialog>
+    <div id="isoHud" class="iso-hud" hidden></div>
+  </main>
+
+  <footer>
+    <div class="footer-content">
+      <button type="button" id="mobileOpenBtn" class="footer-open-btn"
+        title="Open local NIfTI, scene (.nvd), or DICOM — processed on-device, never uploaded">
+        <svg viewBox="0 0 24 24" class="tb-ico" aria-hidden="true">
+          <path d="M3 7a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.5.7L12 7h7a2 2 0 0 1 2 2v1" />
+          <path d="M3 10.5h18l-1.5 7.2a2 2 0 0 1-2 1.6H5.2a2 2 0 0 1-2-1.7L3 7z" />
+        </svg><span>Open</span>
+      </button>
+      <a id="embedFullAppLink" class="footer-open-btn embed-full-link" href="./" target="_blank"
+        rel="noopener noreferrer"
+        title="Open full BrainChop in a new tab to upload your own MRI or DICOM and save outputs" hidden>
+        <span>Full App &#x2197;</span>
+      </a>
+      <div class="footer-item" id="location">
+        <span class="loc-hint-desktop">Drop or <button type="button" id="locationOpenBtn" class="loc-open-link">open local</button> NIfTI images, scenes (.nvd), or DICOM files / folders</span>
+        <span class="loc-hint-mobile">On-device &middot; local files only</span>
+      </div>
+
+      <div class="footer-status">
+        <div class="footer-item" id="activeModelItem" hidden>
+          <span id="activeModelBadge" class="model-badge"></span>
+        </div>
+
+        <div class="footer-item progress-wrap">
+          <progress id="modelProgress" value="0" max="100" aria-label="Model progress" title="Model progress"></progress>
+        </div>
+
+        <div class="footer-item" id="backendStatusItem">
+          <span id="backendStatus" class="status-text" style="color: #9aa0a6; cursor: help"
+            title="Detecting compute backend...">Checking&hellip;</span>
+        </div>
+
+        <a class="star-link" href="https://github.com/neuroneural/brainchop" target="_blank" rel="noopener noreferrer"
+          title="Star BrainChop on GitHub">
+          <span class="github-star">
+            <span class="star-glyph" aria-hidden="true">&#9733;</span>
+            <span id="star-count">646</span>
+          </span>
+        </a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Native Modal Dialog (closedby="any" with Safari pointer fallback in main.js) -->
+  <dialog id="appDialog" closedby="any" aria-labelledby="dialogTitle">
+    <button id="dialogXBtn" class="dialog-x" type="button" aria-label="Close">&times;</button>
+    <h2 id="dialogTitle" class="dialog-title">Message</h2>
+    <div id="dialogMessage"></div>
+    <div id="dialogFooter" class="dialog-footer">
+      <button id="dialogCloseBtn" type="button">Close</button>
+    </div>
+  </dialog>
+
+</body>
+
+</html>

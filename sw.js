@@ -139,6 +139,9 @@ self.addEventListener('fetch', (event) => {
     : url.pathname.replace(/^\//, '');
   if (relPath === 'sw.js') return;
 
+  // The independent preview must never replace the root app's offline index.
+  if (relPath === 'corrections' || relPath.startsWith('corrections/')) return;
+
   if (request.mode === 'navigate') {
     event.respondWith(networkFirstNavigation(request));
     return;
